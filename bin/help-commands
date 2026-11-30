@@ -20,12 +20,15 @@
 #   help-commands          a menu to pick a command and run it
 #   help-commands --list   only the list (also when the output is not a terminal)
 #   help-commands --add    asks for a new command (name, group, what it does, what it runs) and writes it in ~/.local/bin
+#   help-commands --rename <command> <new-name>   renames one of ~/.local/bin; it keeps its group
+#   help-commands --delete <command>              moves one of ~/.local/bin to the Trash, after asking
 #
 # Part of Command Shelf (https://github.com/leonardojaviermaza/command-shelf): its GNOME extension shows the same list in the top bar.
 set -uo pipefail
 
 self=$(basename "$0")
 groups_file="${XDG_CONFIG_HOME:-$HOME/.config}/help-commands/groups"
+own="$HOME/.local/bin"
 
 # The few texts it says, in Spanish when the system is.
 if [[ "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" == es* ]]; then
@@ -48,6 +51,19 @@ if [[ "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" == es* ]]; then
   t_cmd="Qué ejecuta: "
   t_empty="No puede quedar vacío."
   t_added="Listo: %s quedó en %s, en el grupo %s."
+  t_rename_item="✎ Renombrar un comando"
+  t_delete_item="✕ Eliminar un comando"
+  t_pick_rename="¿Cuál renombrar?"
+  t_pick_delete="¿Cuál eliminar?"
+  t_new_name="Nombre nuevo para %s: "
+  t_not_own="%s no es uno de tus comandos de ~/.local/bin: no se puede renombrar ni eliminar desde acá."
+  t_none_own="No tenés comandos propios en ~/.local/bin."
+  t_renamed="Listo: %s ahora se llama %s."
+  t_confirm_delete="¿Mando %s a la Papelera? [s/N] "
+  t_confirm_rm="No hay Papelera (falta gio): ¿borro %s para siempre? [s/N] "
+  t_deleted="Listo: %s eliminado."
+  t_usage="Uso: %s"
+  yes_re='^[sS]'
   default_group="General"
 else
   t_none="No commands of your own installed yet."
@@ -69,6 +85,19 @@ else
   t_cmd="What it runs: "
   t_empty="It cannot be empty."
   t_added="Done: %s is in %s, under %s."
+  t_rename_item="✎ Rename a command"
+  t_delete_item="✕ Delete a command"
+  t_pick_rename="Which one to rename?"
+  t_pick_delete="Which one to delete?"
+  t_new_name="New name for %s: "
+  t_not_own="%s is not one of your commands of ~/.local/bin: it cannot be renamed or deleted from here."
+  t_none_own="You have no commands of your own in ~/.local/bin."
+  t_renamed="Done: %s is now called %s."
+  t_confirm_delete="Move %s to the Trash? [y/N] "
+  t_confirm_rm="There is no Trash (gio is missing): delete %s for good? [y/N] "
+  t_deleted="Done: %s deleted."
+  t_usage="Usage: %s"
+  yes_re='^[yY]'
   default_group="General"
 fi
 
@@ -105,7 +134,7 @@ done < <(
       [[ -f "$f" && -x "$f" && -r "$f" ]] || continue
       name=$(basename "$f")
       [[ "$name" != "$self" && -z "${seen[$name]:-}" ]] || continue
-      top=$(head -c 4096 "$f" 2>/dev/null | tr -d '\0' | head -30)
+      top=$(head -c 4096 "$f" 2>/dev/null | tr -d '\0' 2>/dev/null | head -30)
       head=$(head -5 <<<"$top")
       desc=$(grep -m1 -a '^# help-commands:' <<<"$head" | sed 's/^# help-commands: *//')
       [[ -n "$desc" ]] || continue
@@ -136,7 +165,7 @@ ask() {
 }
 
 add_command() {
-  local name group desc cmd answer i own="$HOME/.local/bin"
+  local name group desc cmd answer i
 
   while :; do
     name=$(ask "$t_name")
@@ -182,10 +211,98 @@ add_command() {
   printf "$t_added\n" "$name" "$own" "$group"
 }
 
-if [[ "${1:-}" == "--add" ]]; then
-  add_command
-  exit 0
-fi
+# In the groups file, the line of a command renamed (third argument) or dropped (no third argument); comments stay.
+move_group_line() {
+  local tmp
+  [[ -f "$groups_file" ]] || return 0
+  tmp=$(mktemp) || return 1
+  FROM=$1 TO=${2:-} awk '
+    BEGIN { from = ENVIRON["FROM"]; to = ENVIRON["TO"] }
+    {
+      at = index($0, "="); key = substr($0, 1, at - 1); gsub(/^[ \t]+|[ \t]+$/, "", key)
+      if ($0 !~ /^[ \t]*#/ && at > 1 && key == from) {
+        if (to != "") { value = substr($0, at + 1); gsub(/^[ \t]+|[ \t]+$/, "", value); print to "=" value }
+        next
+      }
+      print
+    }
+  ' "$groups_file" >"$tmp" && cat "$tmp" >"$groups_file"
+  rm -f "$tmp"
+}
+
+# Whether a command is one of yours in ~/.local/bin; otherwise it says why and fails.
+is_own() {
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && -f "$own/$1" && -w "$own/$1" ]] && return 0
+  # shellcheck disable=SC2059  # the format is ours
+  printf "$t_not_own\n" "$1" >&2
+  return 1
+}
+
+rename_command() {
+  local from=$1 to=${2:-}
+  is_own "$from" || return 1
+  # shellcheck disable=SC2059  # the format is ours
+  [[ -n "$to" ]] || to=$(ask "$(printf "$t_new_name" "$from")")
+  [[ "$to" == "$from" ]] && return 0
+  if [[ ! "$to" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    echo "$t_bad_name" >&2
+    return 1
+  fi
+  if [[ -e "$own/$to" || -e "/usr/local/bin/$to" ]]; then
+    # shellcheck disable=SC2059  # the format is ours
+    printf "$t_taken\n" "$to" >&2
+    return 1
+  fi
+  mv -n -- "$own/$from" "$own/$to" || return 1
+  # It keeps the group the groups file gave it.
+  move_group_line "$from" "$to"
+  # shellcheck disable=SC2059  # the format is ours
+  printf "$t_renamed\n" "$from" "$to"
+}
+
+delete_command() {
+  local answer
+  is_own "$1" || return 1
+  if command -v gio >/dev/null 2>&1; then
+    # shellcheck disable=SC2059  # the format is ours
+    read -rep "$(printf "$t_confirm_delete" "$own/$1")" answer
+    [[ "$answer" =~ $yes_re ]] || return 0
+    gio trash -- "$own/$1" || return 1
+  else
+    # shellcheck disable=SC2059  # the format is ours
+    read -rep "$(printf "$t_confirm_rm" "$own/$1")" answer
+    [[ "$answer" =~ $yes_re ]] || return 0
+    rm -f -- "$own/$1" || return 1
+  fi
+  move_group_line "$1"
+  # shellcheck disable=SC2059  # the format is ours
+  printf "$t_deleted\n" "$1"
+}
+
+case "${1:-}" in
+  --add)
+    add_command
+    exit
+    ;;
+  --rename)
+    if [[ -z "${2:-}" || -z "${3:-}" ]]; then
+      # shellcheck disable=SC2059  # the format is ours
+      printf "$t_usage\n" "$self --rename <command> <new-name>" >&2
+      exit 2
+    fi
+    rename_command "$2" "$3"
+    exit
+    ;;
+  --delete)
+    if [[ -z "${2:-}" ]]; then
+      # shellcheck disable=SC2059  # the format is ours
+      printf "$t_usage\n" "$self --delete <command>" >&2
+      exit 2
+    fi
+    delete_command "$2"
+    exit
+    ;;
+esac
 
 if (( ${#names[@]} == 0 )); then
   echo "$t_none"
@@ -203,6 +320,19 @@ print_list() {
     n=$((n + 1))
     printf '  \e[1m%2d) %-18s\e[0m %s\n' "$n" "${names[$i]}" "${descs[$i]}"
   done
+}
+
+# A whiptail menu of your own commands of ~/.local/bin; prints the name picked.
+pick_own() {
+  local i items=()
+  for i in "${!names[@]}"; do
+    [[ "${paths[$i]}" == "$own/${names[$i]}" && -w "${paths[$i]}" ]] && items+=("${names[$i]}" "${descs[$i]}")
+  done
+  if (( ${#items[@]} == 0 )); then
+    echo "$t_none_own" >&2
+    return 1
+  fi
+  whiptail --title "$t_title" --menu "$1" $(( ${#items[@]} / 2 + 8 )) "$width" $(( ${#items[@]} / 2 )) "${items[@]}" 3>&1 1>&2 2>&3
 }
 
 if [[ "${1:-}" == "--list" || ! -t 0 || ! -t 1 ]]; then
@@ -224,7 +354,7 @@ if command -v whiptail >/dev/null 2>&1; then
     fi
     items+=("${names[$i]}" "${descs[$i]}")
   done
-  items+=("·" "" "+" "$t_add_item")
+  items+=("·" "" "+" "$t_add_item" "✎" "$t_rename_item" "✕" "$t_delete_item")
   menu_h=$(( ${#items[@]} / 2 ))
   (( menu_h > lines - 8 )) && menu_h=$(( lines - 8 ))
   while :; do
@@ -232,10 +362,22 @@ if command -v whiptail >/dev/null 2>&1; then
       $(( menu_h + 8 )) "$width" "$menu_h" "${items[@]}" 3>&1 1>&2 2>&3) || exit 0
     [[ "$choice" != "·" ]] && break
   done
-  if [[ "$choice" == "+" ]]; then
-    add_command
-    exit 0
-  fi
+  case "$choice" in
+    "+")
+      add_command
+      exit
+      ;;
+    "✎")
+      name=$(pick_own "$t_pick_rename") || exit 0
+      rename_command "$name"
+      exit
+      ;;
+    "✕")
+      name=$(pick_own "$t_pick_delete") || exit 0
+      delete_command "$name"
+      exit
+      ;;
+  esac
   for i in "${!names[@]}"; do
     [[ "${names[$i]}" == "$choice" ]] && pick=$i && break
   done

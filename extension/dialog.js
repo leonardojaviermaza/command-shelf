@@ -5,9 +5,9 @@
 // And the window that asks for the parameters a command declares (# help-commands-arg:) before running it: one field each,
 // starting with its value if it has one, its proposed values as buttons; a required one left empty stops it from running.
 //
-// And the window of ✎: the same fields of a command, filled, to change what it does, its group and its parameters. Saving
-// rewrites only those header lines. For one owned by root only the group changes, in the groups file; «Open in the editor»
-// opens the raw file.
+// And the window of ✎: the same fields of a command, filled, to change its name, what it does, its group and its parameters.
+// Saving rewrites only those header lines, and a new name moves the script. For one owned by root only the group changes, in
+// the groups file; «Open in the editor» opens the raw file. «Delete…» asks, then sends the script to the Trash.
 
 import GObject from 'gi://GObject';
 import St from 'gi://St';
@@ -15,7 +15,8 @@ import Clutter from 'gi://Clutter';
 
 import * as ModalDialog from 'resource:///org/gnome/shell/ui/modalDialog.js';
 
-import {argvFor, createCommand, formatArg, isKnownGroup, saveCommand} from './commands.js';
+import {argvFor, canManage, checkRename, createCommand, deleteCommand, formatArg, isKnownGroup, renameCommand, saveCommand}
+    from './commands.js';
 import {says} from './texts.js';
 
 // The existing groups as buttons under the group field, and a line that says whether what is typed is one of them or a new one.
@@ -191,7 +192,7 @@ class ArgsDialog extends ModalDialog.ModalDialog {
 
 export const EditCommandDialog = GObject.registerClass(
 class EditCommandDialog extends ModalDialog.ModalDialog {
-    _init(command, groups, onSaved, openRaw) {
+    _init(command, groups, onSaved, openRaw, onDeleted) {
         super._init({styleClass: 'command-shelf-dialog', destroyOnClose: true});
 
         this._commandItem = command;
@@ -206,6 +207,9 @@ class EditCommandDialog extends ModalDialog.ModalDialog {
         const box = new St.BoxLayout({vertical: true, style: 'spacing: 8px; min-width: 40em;'});
         box.add_child(new St.Label({text: command.name, style: 'font-weight: bold; font-size: larger;'}));
         box.add_child(new St.Label({text: command.path, style: 'font-size: smaller; opacity: 0.7; margin-bottom: 6px;'}));
+
+        // Only yours of ~/.local/bin change their name: the others stay where they are.
+        this._name = this._field(box, says('name'), command.name, canManage(command));
 
         if (groupOnly) {
             const note = new St.Label({text: says(nothing ? 'readOnly' : 'rootNote'), style: 'font-size: smaller;'});
@@ -236,13 +240,20 @@ class EditCommandDialog extends ModalDialog.ModalDialog {
         this._error = errorLabel(box);
         this.contentLayout.add_child(box);
 
-        const buttons = [
+        const buttons = [];
+        if (canManage(command)) {
+            buttons.push({label: says('delete'), action: () => {
+                this.close();
+                new DeleteDialog(command, onDeleted).open();
+            }});
+        }
+        buttons.push(
             {label: says('openRaw'), action: () => {
                 this.close();
                 openRaw();
             }},
             {label: says('cancel'), action: () => this.close(), key: Clutter.KEY_Escape},
-        ];
+        );
         if (!nothing)
             buttons.push({label: says('saveEdit'), action: () => this._save(), default: true});
         this.setButtons(buttons);
@@ -314,9 +325,46 @@ class EditCommandDialog extends ModalDialog.ModalDialog {
         const group = spelled(this._group, this._groups);
 
         try {
+            // The new name is checked first, so a taken one changes nothing.
+            const name = checkRename(command, this._name.get_text(), says);
             saveCommand(command, {description: this._description.get_text(), group, args: command.writable ? args : command.args}, says);
+            renameCommand(command, name, says);
             this.close();
-            this._onSaved(group);
+            this._onSaved(name, group);
+        } catch (error) {
+            this._error.set_text(error.message);
+        }
+    }
+});
+
+// Asks before deleting a command; its script goes to the Trash, so it can be brought back from there.
+export const DeleteDialog = GObject.registerClass(
+class DeleteDialog extends ModalDialog.ModalDialog {
+    _init(command, onDeleted) {
+        super._init({styleClass: 'command-shelf-dialog', destroyOnClose: true});
+
+        this._command = command;
+        this._onDeleted = onDeleted;
+
+        const box = new St.BoxLayout({vertical: true, style: 'spacing: 8px; min-width: 28em; max-width: 36em;'});
+        box.add_child(new St.Label({text: says('deleteTitle', command.name), style: 'font-weight: bold; font-size: larger;'}));
+        const body = new St.Label({text: says('deleteBody', command.path)});
+        body.clutter_text.line_wrap = true;
+        box.add_child(body);
+        this._error = errorLabel(box);
+        this.contentLayout.add_child(box);
+
+        this.setButtons([
+            {label: says('cancel'), action: () => this.close(), key: Clutter.KEY_Escape, default: true},
+            {label: says('delete'), action: () => this._delete()},
+        ]);
+    }
+
+    _delete() {
+        try {
+            deleteCommand(this._command, says);
+            this.close();
+            this._onDeleted();
         } catch (error) {
             this._error.set_text(error.message);
         }
