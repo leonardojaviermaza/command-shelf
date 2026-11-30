@@ -54,7 +54,8 @@ GLib.setenv('HOME', home, true);
 GLib.setenv('XDG_CONFIG_HOME', config, true);
 
 const {scan, parseHeader, parseArg, argvFor, parseGroups, DEFAULT_GROUP, validName, groupNames, isKnownGroup, scriptFor, createCommand,
-    formatArg, checkArgs, rewriteHeader, setGroupLine, saveCommand} =
+    formatArg, checkArgs, rewriteHeader, setGroupLine, saveCommand, canManage, renameGroupLine, checkRename, renameCommand,
+    deleteCommand} =
     await import('../extension/commands.js');
 const says = (key, ...args) => [key, ...args].join(':');
 
@@ -242,6 +243,44 @@ check('saveCommand on a root one only writes its group in the groups file', [
     saveCommand(rootOne, {description: 'ignored', group: 'Admin', args: []}, says),
     new TextDecoder().decode(GLib.file_get_contents(`${config}/help-commands/groups`)[1]),
 ], [`${config}/help-commands/groups`, '# comment\n*=Personal\nvpn-up = Work\nroot-tool=Admin\n']);
+
+check('renameGroupLine renames or drops one line and keeps comments', [
+    renameGroupLine('# vpn-up=X\n*=P\nvpn-up = Work\n', 'vpn-up', 'vpn-on'),
+    renameGroupLine('a=1\nb=2\n', 'a', null),
+], ['# vpn-up=X\n*=P\nvpn-on=Work\n', 'b=2\n']);
+
+const named = async name => (await scan()).find(each => each.name === name);
+check('your own commands can be renamed and deleted, the root ones cannot', [canManage(await named('vpn-up')), canManage(rootOne)],
+    [true, false]);
+const renameRefusal = (command, name) => {
+    try {
+        return checkRename(command, name, says);
+    } catch (error) {
+        return error.message;
+    }
+};
+check('checkRename refuses a bad name, a taken one and a root one, and lets the same name through', [
+    renameRefusal(await named('vpn-up'), 'vpn up'),
+    renameRefusal(await named('vpn-up'), 'open-writes'),
+    renameRefusal(rootOne, 'other'),
+    renameRefusal(await named('vpn-up'), ' vpn-up '),
+], ['invalidName', 'nameTaken:open-writes', 'cannotManage:root-tool', 'vpn-up']);
+
+check('renameCommand moves the script', renameCommand(await named('vpn-up'), 'vpn-on', says), `${bin}/vpn-on`);
+const renamedOne = await named('vpn-on');
+check('the renamed one is gone under its old name, stays executable and keeps its group from the groups file', [
+    await named('vpn-up'),
+    GLib.file_test(`${bin}/vpn-on`, GLib.FileTest.IS_EXECUTABLE),
+    renamedOne?.group,
+    new TextDecoder().decode(GLib.file_get_contents(`${config}/help-commands/groups`)[1]).includes('vpn-on=Work'),
+], [undefined, true, 'Work', true]);
+
+deleteCommand(renamedOne, says);
+check('deleteCommand takes it off the list, to the Trash, and drops its group line', [
+    await named('vpn-on'),
+    GLib.file_test(`${home}/.local/share/Trash/files/vpn-on`, GLib.FileTest.EXISTS),
+    new TextDecoder().decode(GLib.file_get_contents(`${config}/help-commands/groups`)[1]).includes('vpn-on'),
+], [undefined, true, false]);
 
 GLib.spawn_command_line_sync(`rm -rf ${GLib.shell_quote(home)}`);
 

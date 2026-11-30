@@ -416,3 +416,87 @@ export async function scan() {
 
     return commands.sort((a, b) => a.group.localeCompare(b.group) || a.name.localeCompare(b.name));
 }
+
+/**
+ * Whether a command can be renamed or deleted from the menu: only the ones of ~/.local/bin you can write. Someone else's, or
+ * the ones of /usr/local/bin, stay where they are.
+ */
+export function canManage(command) {
+    return command.writable && GLib.path_get_dirname(command.path) === ownFolder();
+}
+
+/** The groups file with the line of `from` renamed to `to`, or dropped when `to` is null; comments and the rest stay. */
+export function renameGroupLine(text, from, to) {
+    const out = [];
+
+    for (const line of text.split('\n')) {
+        const trimmed = line.trim();
+        const equals = trimmed.indexOf('=');
+        const mine = !trimmed.startsWith('#') && equals > 0 && trimmed.slice(0, equals).trim() === from;
+
+        if (!mine)
+            out.push(line);
+        else if (to !== null)
+            out.push(`${to}=${trimmed.slice(equals + 1).trim()}`);
+    }
+
+    return out.join('\n');
+}
+
+// A renamed command keeps the group the groups file gave it; a deleted one leaves no line behind.
+function moveGroupLine(from, to) {
+    const path = groupsFile();
+    let text;
+
+    try {
+        text = new TextDecoder().decode(GLib.file_get_contents(path)[1]);
+    } catch {
+        return;
+    }
+
+    const changed = renameGroupLine(text, from, to);
+    if (changed !== text)
+        GLib.file_set_contents(path, changed);
+}
+
+/**
+ * Checks a new name for a command before anything changes: one of yours, valid, and free (its own name is free for itself).
+ * Throws with the reason the window shows; returns the name, trimmed.
+ */
+export function checkRename(command, newName, says) {
+    const trimmed = newName.trim();
+
+    if (trimmed === command.name)
+        return trimmed;
+    if (!canManage(command))
+        throw new Error(says('cannotManage', command.name));
+    if (!validName(trimmed))
+        throw new Error(says('invalidName'));
+    if (exists(trimmed))
+        throw new Error(says('nameTaken', trimmed));
+
+    return trimmed;
+}
+
+/** Renames a command of ~/.local/bin: the script moves (its mode stays) and its line of the groups file follows. Returns the path. */
+export function renameCommand(command, newName, says) {
+    const trimmed = checkRename(command, newName, says);
+
+    if (trimmed === command.name)
+        return command.path;
+
+    const target = GLib.build_filenamev([ownFolder(), trimmed]);
+    Gio.File.new_for_path(command.path).move(Gio.File.new_for_path(target), Gio.FileCopyFlags.NONE, null, null);
+    moveGroupLine(command.name, trimmed);
+
+    return target;
+}
+
+/** Deletes a command of ~/.local/bin by moving its script to the Trash, so it can still be brought back from there. */
+export function deleteCommand(command, says) {
+    if (!canManage(command))
+        throw new Error(says('cannotManage', command.name));
+
+    Gio.File.new_for_path(command.path).trash(null);
+    moveGroupLine(command.name, null);
+}

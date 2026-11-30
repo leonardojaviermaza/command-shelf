@@ -180,8 +180,8 @@ class ShelfButton extends PanelMenu.Button {
         });
         editButton.connect('clicked', () => {
             this.menu.close();
-            new EditCommandDialog(command, groups, group => Main.notify(TITLE, says('saved', command.name, group)),
-                () => openRaw(command)).open();
+            new EditCommandDialog(command, groups, (name, group) => Main.notify(TITLE, says('saved', name, group)),
+                () => openRaw(command), () => Main.notify(TITLE, says('deleted', command.name))).open();
         });
         item.add_child(editButton);
 
